@@ -6,7 +6,11 @@
 //!
 //! (c) 2025-2026 Relaxed Communications GmbH <info@relaxedcommunications.com>
 //!
-//! See [https://www.ean-search.org/ean-database-api.html](https://www.ean-search.org/ean-database-api.html)
+//! To use the library, you need an API token, see [https://www.ean-search.org/ean-database-api.html](https://www.ean-search.org/ean-database-api.html)
+//!
+//! The [API introduction](https://www.ean-search.org/ean-api-intro.html) describes all operations,
+//! with examples in other languages. Libraries for other programming languages are listed on the
+//! [EAN-Search libraries page](https://www.ean-search.org/ean-libraries.html).
 
 use std::{fmt, thread, time};
 use std::error::Error;
@@ -14,7 +18,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_with::{DisplayFromStr, serde_as};
 use serde_json::Value;
-use base64::{Engine as _, engine::general_purpose};
+use base64::{Engine as _, alphabet, engine::{general_purpose, DecodePaddingMode}};
 
 /// A product returned from the EAN database
 #[serde_as]
@@ -120,260 +124,219 @@ struct APIError {
 }
 
 const MAX_API_TRIES: i32 = 3;
+const API_URL: &str = "https://api.ean-search.org/api";
 
 /// The access object to make API requests to the EAN database
 pub struct EANSearch {
-	client: reqwest::blocking::Client,
-    base_url: String,
-	remaining: i64,
+    client: reqwest::blocking::Client,
+    token: String,
+    remaining: i64,
 }
 
 impl EANSearch {
     /// Construct the database access object with your API token
     pub fn new(token: &str) -> Self {
-		let client = reqwest::blocking::Client::builder()
-			.user_agent(concat!("rust-eansearch/", env!("CARGO_PKG_VERSION")))
-			.build().unwrap();
-        let base_url = String::from("https://api.ean-search.org/api?format=json&token=") + &token;
-		let remaining = -1;
-        Self { client, base_url, remaining }
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(concat!("rust-eansearch/", env!("CARGO_PKG_VERSION")))
+            .build().expect("failed to initialize HTTP client");
+        let token = String::from(token);
+        let remaining = -1;
+        Self { client, token, remaining }
     }
 
     /// Search for a product by EAN barcode
     pub fn barcode_lookup(&mut self, ean: u64, language: Option<i8>) -> Result<Option<ExtProduct>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=barcode-lookup&ean=" + &ean.to_string()
-            + "&language=" + &language.unwrap_or(1).to_string();
-        let body = self.api_call(&url).unwrap();
-        let json : Result<Option<Vec<ExtProduct>>, serde_json::Error> = serde_json::from_str(&body);
-        match json {
-            Ok(p) => Ok(Some(p.unwrap()[0].clone())), // EAN found
-            Err(_e) =>  {
-                let api_error : Result<Vec<APIError>, serde_json::Error> = serde_json::from_str(&body);
-                match api_error {
-                    Ok(e) => {
-                        if e[0].error == "Barcode not found" {
-                            Ok(None)    // Rust has a better way to represent EAN not found
-                        } else {
-                            Err(e[0].error.clone().into()) // API error
-                        }
-                    }
-                    Err(_e) => Err("Undefined API error".into())
-                }
-            },
-        }
+        self.api_call_first::<ExtProduct>(&[
+            ("op", "barcode-lookup".to_string()),
+            ("ean", ean.to_string()),
+            ("language", language.unwrap_or(1).to_string()),
+        ])
     }
 
     /// Lookup a book by ISBN-10 or ISBN-13 code
     pub fn isbn_lookup(&mut self, isbn: u64) -> Result<Option<ExtProduct>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=barcode-lookup&isbn=" + &isbn.to_string();
-        let body = self.api_call(&url).unwrap();
-        let json : Result<Option<Vec<ExtProduct>>, serde_json::Error> = serde_json::from_str(&body);
-        match json {
-            Ok(p) => Ok(Some(p.unwrap()[0].clone())), // EAN found
-            Err(_e) =>  {
-                let api_error : Result<Vec<APIError>, serde_json::Error> = serde_json::from_str(&body);
-                match api_error {
-                    Ok(e) => {
-                        if e[0].error == "Barcode not found" {
-                            Ok(None)    // Rust has a better way to represent EAN not found
-                        } else {
-                            Err(e[0].error.clone().into()) // API error
-                        }
-                    }
-                    Err(_e) => Err("Undefined API error".into())
-                }
-            },
+        self.api_call_first::<ExtProduct>(&[
+            ("op", "barcode-lookup".to_string()),
+            ("isbn", isbn.to_string()),
+        ])
+    }
+
+    /// Make an API request, retrying a few times if we hit the rate limit
+    fn api_call(&mut self, params: &[(&str, String)]) -> Result<String, Box<dyn Error>> {
+        let mut query: Vec<(&str, &str)> = vec![("format", "json"), ("token", self.token.as_str())];
+        query.extend(params.iter().map(|(k, v)| (*k, v.as_str())));
+        let url = reqwest::Url::parse_with_params(API_URL, &query)?;
+        let mut tries = 1;
+        loop {
+            let resp = self.client.get(url.clone()).send()?;
+            self.remaining = resp.headers().get("x-credits-remaining")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(-1);
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && tries < MAX_API_TRIES {
+                thread::sleep(time::Duration::from_secs(1)); // wait 1 sec
+                tries += 1;
+                continue;
+            }
+            return Ok(resp.text()?);
         }
     }
 
-    fn api_call(&mut self, url: &String) -> Result<String, Box<dyn Error>> {
-        let resp = self.client.get(url).send().unwrap();
-		if let Some(credits) = resp.headers().get("x-credits-remaining") {
-			self.remaining = credits.to_str().unwrap().parse().unwrap();
-		} else {
-			self.remaining = -1;
-		}
-        return Ok(resp.text()?);
-	}
+    /// Parse an API error message from the response body
+    fn api_error(body: &str) -> Option<String> {
+        serde_json::from_str::<Vec<APIError>>(body).ok()
+            .and_then(|mut e| if e.is_empty() { None } else { Some(e.swap_remove(0).error) })
+    }
 
     /// Call the API and return the first entry of the result list (None if nothing was found)
-    fn api_call_first<T: DeserializeOwned>(&mut self, url: &String) -> Result<Option<T>, Box<dyn Error>> {
-        let body = self.api_call(url)?;
-        let json : Result<Vec<T>, serde_json::Error> = serde_json::from_str(&body);
-        match json {
+    fn api_call_first<T: DeserializeOwned>(&mut self, params: &[(&str, String)]) -> Result<Option<T>, Box<dyn Error>> {
+        let body = self.api_call(params)?;
+        match serde_json::from_str::<Vec<T>>(&body) {
             Ok(mut l) => Ok(if l.is_empty() { None } else { Some(l.swap_remove(0)) }),
-            Err(_e) => {
-                let api_error : Result<Vec<APIError>, serde_json::Error> = serde_json::from_str(&body);
-                match api_error {
-                    Ok(e) => {
-                        if e[0].error.to_lowercase().contains("not found") {
-                            Ok(None)    // no match is not an error
-                        } else {
-                            Err(e[0].error.clone().into()) // API error
-                        }
-                    }
-                    Err(_e) => Err("Undefined API error".into()),
-                }
+            Err(_e) => match Self::api_error(&body) {
+                Some(e) if e.to_lowercase().contains("not found") => Ok(None), // no match is not an error
+                Some(e) => Err(e.into()), // API error
+                None => Err("Undefined API error".into()),
             },
         }
     }
 
-    fn api_call_list(&mut self, url: &String, tries: i32) -> Result<Vec<Product>, Box<dyn Error>> {
-        let resp = self.client.get(url).send().unwrap();
-		if let Some(credits) = resp.headers().get("x-credits-remaining") {
-			self.remaining = credits.to_str().unwrap().parse().unwrap();
-		} else {
-			self.remaining = -1;
-		}
-		if resp.status() == 429 && tries < MAX_API_TRIES {
-			thread::sleep(time::Duration::from_secs(1)); // wait 1 sec
-			return self.api_call_list(&url, tries + 1)
-		}
-        let body = resp.text()?;
-        let api_error : Result<Vec<APIError>, serde_json::Error> = serde_json::from_str(&body);
-        if api_error.is_ok() {
-            return Err(api_error.unwrap()[0].error.clone().into()); // API error
+    /// Call the API and return the first entry of the result list, a missing result is an error
+    fn api_call_single<T: DeserializeOwned>(&mut self, params: &[(&str, String)]) -> Result<T, Box<dyn Error>> {
+        let body = self.api_call(params)?;
+        match serde_json::from_str::<Vec<T>>(&body) {
+            Ok(mut l) if !l.is_empty() => Ok(l.swap_remove(0)),
+            _ => Err(Self::api_error(&body).unwrap_or_else(|| "Undefined API error".to_string()).into()),
         }
-        let json : Value = serde_json::from_str(&body)?;
-        let pl = &json["productlist"];
-        let json_list = serde_json::to_string(pl);
-        let result : Vec<Product> = serde_json::from_str(&json_list.unwrap())?;
+    }
+
+    fn api_call_list(&mut self, params: &[(&str, String)]) -> Result<Vec<Product>, Box<dyn Error>> {
+        let body = self.api_call(params)?;
+        if let Some(e) = Self::api_error(&body) {
+            return Err(e.into()); // API error
+        }
+        let mut json : Value = serde_json::from_str(&body)?;
+        let result : Vec<Product> = serde_json::from_value(json["productlist"].take())?;
         Ok(result)
     }
 
     /// Find the Amazon ASIN for an EAN / ISBN-13 barcode
     pub fn find_asin_for_ean(&mut self, ean: u64) -> Result<Option<String>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=asin-for-ean-lookup&ean=" + &ean.to_string();
-        Ok(self.api_call_first::<AsinLookup>(&url)?.map(|r| r.asin))
+        Ok(self.api_call_first::<AsinLookup>(&[
+            ("op", "asin-for-ean-lookup".to_string()),
+            ("ean", ean.to_string()),
+        ])?.map(|r| r.asin))
     }
 
     /// Find the EAN barcode for an Amazon ASIN
     pub fn find_ean_for_asin(&mut self, asin: &str) -> Result<Option<u64>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=ean-for-asin-lookup&asin=" + asin;
-        Ok(self.api_call_first::<AsinLookup>(&url)?.map(|r| r.ean))
+        Ok(self.api_call_first::<AsinLookup>(&[
+            ("op", "ean-for-asin-lookup".to_string()),
+            ("asin", asin.to_string()),
+        ])?.map(|r| r.ean))
     }
 
     /// Find the Library of Congress Control Number (LCCN) for an EAN / ISBN-13 barcode
     pub fn find_lccn_for_ean(&mut self, ean: u64) -> Result<Option<String>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=lccn-for-ean-lookup&ean=" + &ean.to_string();
-        Ok(self.api_call_first::<LccnLookup>(&url)?.map(|r| r.lccn))
+        Ok(self.api_call_first::<LccnLookup>(&[
+            ("op", "lccn-for-ean-lookup".to_string()),
+            ("ean", ean.to_string()),
+        ])?.map(|r| r.lccn))
     }
 
     /// Find the EAN barcode for a Library of Congress Control Number (LCCN).
     /// Note that there can be multiple EANs for one LCCN, this returns the first one found.
     pub fn find_ean_for_lccn(&mut self, lccn: &str) -> Result<Option<u64>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=ean-for-lccn-lookup&lccn=" + lccn;
-        Ok(self.api_call_first::<LccnLookup>(&url)?.map(|r| r.ean))
+        Ok(self.api_call_first::<LccnLookup>(&[
+            ("op", "ean-for-lccn-lookup".to_string()),
+            ("lccn", lccn.to_string()),
+        ])?.map(|r| r.ean))
     }
 
-    /// Search for all products with an EAN barcode staring with this prefix
+    /// Search for all products with an EAN barcode starting with this prefix
     pub fn barcode_prefix_search(&mut self, prefix: u64, language: Option<i8>, page: Option<i32>) -> Result<Vec<Product>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=barcode-prefix-search&prefix=" + &prefix.to_string()
-            + "&page=" + &page.unwrap_or(0).to_string()
-            + "&language=" + &language.unwrap_or(1).to_string();
-		self.api_call_list(&url, 1)
+        self.api_call_list(&[
+            ("op", "barcode-prefix-search".to_string()),
+            ("prefix", prefix.to_string()),
+            ("page", page.unwrap_or(0).to_string()),
+            ("language", language.unwrap_or(1).to_string()),
+        ])
     }
 
     /// Search for all products matching all keywords in name parameter
     pub fn product_search(&mut self, name: &str, language: Option<i8>, page: Option<i32>) -> Result<Vec<Product>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=product-search&name=" + name
-            + "&language=" + &language.unwrap_or(99).to_string()
-            + "&page=" + &page.unwrap_or(0).to_string();
-		self.api_call_list(&url, 1)
+        self.api_call_list(&[
+            ("op", "product-search".to_string()),
+            ("name", name.to_string()),
+            ("language", language.unwrap_or(99).to_string()),
+            ("page", page.unwrap_or(0).to_string()),
+        ])
     }
 
-    /// Search for products with similar keywords
+    /// Search for products with similar keywords: finds products that match many, but not necessarily all keywords.
+    ///
+    /// See [similar product search](https://www.ean-search.org/blog/api-similar-product-search.html) for details.
     pub fn similar_product_search(&mut self, name: &str, language: Option<i8>, page: Option<i32>) -> Result<Vec<Product>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=similar-product-search&name=" + name
-            + "&language=" + &language.unwrap_or(99).to_string()
-            + "&page=" + &page.unwrap_or(0).to_string();
-		self.api_call_list(&url, 1)
+        self.api_call_list(&[
+            ("op", "similar-product-search".to_string()),
+            ("name", name.to_string()),
+            ("language", language.unwrap_or(99).to_string()),
+            ("page", page.unwrap_or(0).to_string()),
+        ])
     }
 
-    /// Search for all products in a product catgory, optionally restricted by keywords in the name parameter
+    /// Search for all products in a product category, optionally restricted by keywords in the name parameter
     pub fn category_search(&mut self, category: i32, name: Option<&str>, language: Option<i8>, page: Option<i32>) -> Result<Vec<Product>, Box<dyn Error>> {
-        let mut url : String = self.base_url.to_owned()
-            + "&op=category-search&category=" + &category.to_string();
-        if name.is_some() {
-            url = url + "&name=" + name.unwrap();
-        };
-        url = url + "&language=" + &language.unwrap_or(99).to_string()
-            + "&page=" + &page.unwrap_or(0).to_string();
-		self.api_call_list(&url, 1)
+        let mut params = vec![
+            ("op", "category-search".to_string()),
+            ("category", category.to_string()),
+        ];
+        if let Some(n) = name {
+            params.push(("name", n.to_string()));
+        }
+        params.push(("language", language.unwrap_or(99).to_string()));
+        params.push(("page", page.unwrap_or(0).to_string()));
+        self.api_call_list(&params)
     }
 
-    /// Query the country that issued an EAN barcode (available, even if we don't have specific in formation on the product)
+    /// Query the country that issued an EAN barcode (available, even if we don't have specific information on the product)
     pub fn issuing_country(&mut self, ean: u64) -> Result<String, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=issuing-country&ean=" + &ean.to_string();
-        let body = self.api_call(&url).unwrap();
-        let json : Result<Vec<ProductCountry>, serde_json::Error> = serde_json::from_str(&body);
-        match json {
-            Ok(p) => Ok(p[0].issuing_country.clone()),
-            Err(_e) =>  {
-                let api_error : Result<Vec<APIError>, serde_json::Error> = serde_json::from_str(&body);
-                match api_error {
-                    Ok(e) => Err(e[0].error.clone().into()),
-                    Err(_e) => Err("Undefined API error".into()),
-                }
-            },
-        }
+        Ok(self.api_call_single::<ProductCountry>(&[
+            ("op", "issuing-country".to_string()),
+            ("ean", ean.to_string()),
+        ])?.issuing_country)
     }
 
     /// Verify if the provided number is a valid EAN barcode
     pub fn verify_checksum(&mut self, ean: u64) -> Result<bool, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=verify-checksum&ean=" + &ean.to_string();
-        let body = self.api_call(&url).unwrap();
-        let json : Result<Vec<VerifyChecksum>, serde_json::Error> = serde_json::from_str(&body);
-        match json {
-            Ok(p) => Ok(p[0].valid == "1"),
-            Err(_e) =>  {
-                let api_error : Result<Vec<APIError>, serde_json::Error> = serde_json::from_str(&body);
-                match api_error {
-                    Ok(e) => Err(e[0].error.clone().into()),
-                    Err(_e) => Err("Undefined API error".into()),
-                }
-            },
-        }
+        Ok(self.api_call_single::<VerifyChecksum>(&[
+            ("op", "verify-checksum".to_string()),
+            ("ean", ean.to_string()),
+        ])?.valid == "1")
     }
 
     /// Get a PNG image of the EAN barcode
     pub fn barcode_image(&mut self, ean: u64, width: Option<i32>, height: Option<i32>) -> Result<Vec<u8>, Box<dyn Error>> {
-        let url : String = self.base_url.to_owned()
-            + "&op=barcode-image&ean=" + &ean.to_string()
-            + "&width=" + &width.unwrap_or(102).to_string() + "&height=" + &height.unwrap_or(50).to_string();
-        let body = self.api_call(&url).unwrap();
-        let json : Result<Vec<BarcodeImage>, serde_json::Error> = serde_json::from_str(&body);
-        match json {
-            Ok(p) => Ok(general_purpose::STANDARD_NO_PAD.decode(&p[0].barcode).unwrap()),
-            Err(_e) =>  {
-                let api_error : Result<Vec<APIError>, serde_json::Error> = serde_json::from_str(&body);
-                match api_error {
-                    Ok(e) => Err(e[0].error.clone().into()),
-                    Err(_e) => Err("Undefined API error".into()),
-                }
-            },
-        }
+        let img = self.api_call_single::<BarcodeImage>(&[
+            ("op", "barcode-image".to_string()),
+            ("ean", ean.to_string()),
+            ("width", width.unwrap_or(102).to_string()),
+            ("height", height.unwrap_or(50).to_string()),
+        ])?;
+        // accept base64 data with or without padding
+        let engine = general_purpose::GeneralPurpose::new(&alphabet::STANDARD,
+            general_purpose::GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+        Ok(engine.decode(&img.barcode)?)
     }
 
     /// Check how many requests are still available for your account in this payment cycle
+    /// (returns -1 if the number of remaining credits could not be determined)
     pub fn credits_remaining(&mut self) -> i64 {
-		if self.remaining < 0 {
-			let url : String = self.base_url.to_owned() + "&op=account-status";
-			let _ = self.api_call(&url).unwrap();
-		}
-		self.remaining
-	}
+        if self.remaining < 0 {
+            let _ = self.api_call(&[("op", "account-status".to_string())]);
+        }
+        self.remaining
+    }
 
 }
 
